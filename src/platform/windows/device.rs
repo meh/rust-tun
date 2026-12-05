@@ -14,6 +14,7 @@
 
 use std::io::{Read, Write};
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::sys;
@@ -24,6 +25,32 @@ use crate::device::AbstractDevice;
 use crate::error::{Error, Result};
 use crate::windows::AbstractDeviceExt;
 use wintun_bindings::{Adapter, MAX_RING_CAPACITY, Session, load_from_path};
+
+fn resolve_wintun_file(wintun_file: &Path) -> PathBuf {
+    if wintun_file.is_absolute() {
+        return wintun_file.to_path_buf();
+    }
+
+    if let Ok(current_dir) = std::env::current_dir() {
+        for directory in current_dir.ancestors() {
+            let candidate = directory.join(wintun_file);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+
+    if let Ok(executable) = std::env::current_exe() {
+        for directory in executable.ancestors() {
+            let candidate = directory.join(wintun_file);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+
+    wintun_file.to_path_buf()
+}
 
 fn network_tuple_for_family(
     adapter: &Adapter,
@@ -61,7 +88,7 @@ impl Device {
     pub fn new(config: &Configuration) -> Result<Self> {
         let layer = config.layer.unwrap_or(Layer::L3);
         if layer == Layer::L3 {
-            let wintun_file = &config.platform_config.wintun_file;
+            let wintun_file = resolve_wintun_file(Path::new(&config.platform_config.wintun_file));
             let wintun = unsafe { load_from_path(wintun_file)? };
             let tun_name = config.tun_name.as_deref().unwrap_or("wintun");
             let guid = config.platform_config.device_guid;

@@ -165,7 +165,7 @@ pub fn set_interface_metric(luid: u64, metric: u32, ipv6: bool) -> io::Result<()
     // `SitePrefixLength` must be zeroed and not modified
     row.SitePrefixLength = 0;
     row.Metric = metric;
-    row.UseAutomaticMetric = false;
+    row.UseAutomaticMetric = 0;
 
     // SAFETY: `row` is initialized and has luid set
     let status = unsafe { SetIpInterfaceEntry(&mut row) };
@@ -351,7 +351,7 @@ pub fn notify_ip_interface_change<T: FnMut(&MIB_IPINTERFACE_ROW, i32) + Send + '
             AF_UNSPEC,
             Some(outer_callback),
             callback.as_ptr().cast(),
-            false,
+            0,
             &raw mut context.handle,
         )
     };
