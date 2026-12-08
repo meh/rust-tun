@@ -96,7 +96,7 @@ impl Reader {
         };
 
         let either_buf = if self.offset != 0 {
-            &mut *local_buf
+            &mut local_buf[..in_buf_len]
         } else {
             &mut *in_buf
         };
@@ -396,6 +396,21 @@ mod test {
         )
     }
 
+    fn datagram_pair() -> (Fd, Fd) {
+        let mut fds = [0; 2];
+        let res = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) };
+        assert_eq!(
+            res,
+            0,
+            "socketpair(2) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        (
+            Fd::new(fds[0], true).unwrap(),
+            Fd::new(fds[1], true).unwrap(),
+        )
+    }
+
     #[test]
     fn recv_timeout_times_out_on_a_silent_fd() {
         let (rx, _tx) = pipe();
@@ -420,5 +435,21 @@ mod test {
         let amount = tun.recv_timeout(&mut buf, Duration::from_secs(10)).unwrap();
         assert_eq!(&buf[..amount], b"hello");
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn recv_with_packet_information_truncates_to_the_caller_buffer() {
+        let (rx, tx) = datagram_pair();
+        let tun = Tun::new(rx, 1500, true);
+        let payload = [0x45; 128];
+        let mut packet = [0; 132];
+        packet[4..].copy_from_slice(&payload);
+        tx.write(&packet).unwrap();
+
+        let mut buf = [0; 64];
+        let amount = tun.recv(&mut buf).unwrap();
+
+        assert_eq!(amount, buf.len());
+        assert_eq!(&buf[..amount], &payload[..amount]);
     }
 }
