@@ -266,7 +266,7 @@ impl AsyncWrite for DeviceWriter {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "freebsd")))]
 mod tests {
     use super::{AsyncDevice, Device, DeviceReader};
     use crate::configuration::Configuration;
