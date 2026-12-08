@@ -16,7 +16,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 use futures_core::ready;
 use std::future::Future;
-use std::io::{IoSlice, Read, Write};
+use std::io::IoSlice;
 use std::sync::Arc;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
@@ -144,13 +144,10 @@ impl AsyncRead for AsyncDevice {
         let this = self.get_mut();
         loop {
             ready!(poll_error_readiness(&this.inner, &mut this.read_ready, cx,))?;
-            let inner = Arc::get_mut(&mut this.inner)
-                .expect("AsyncDevice readiness future still holds the device");
-            let ready = inner.ready_mut(Interest::READABLE | Interest::ERROR);
+            let ready = this.inner.ready(Interest::READABLE | Interest::ERROR);
             tokio::pin!(ready);
             let mut guard = ready!(ready.as_mut().poll(cx))?;
-            let rbuf = buf.initialize_unfilled();
-            match guard.try_io(|inner| inner.get_mut().read(rbuf)) {
+            match guard.try_io(|inner| inner.get_ref().recv(buf.initialize_unfilled())) {
                 Ok(result) => return Poll::Ready(result.map(|n| buf.advance(n))),
                 Err(_would_block) => continue,
             }
@@ -160,33 +157,21 @@ impl AsyncRead for AsyncDevice {
 
 impl AsyncWrite for AsyncDevice {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        clear_readiness(&mut self.read_ready);
         loop {
-            let inner = Arc::get_mut(&mut self.inner)
-                .expect("AsyncDevice readiness future still holds the device");
-            let mut guard = ready!(inner.poll_write_ready_mut(cx))?;
-            match guard.try_io(|inner| inner.get_mut().write(buf)) {
+            let mut guard = ready!(self.inner.poll_write_ready(cx))?;
+            match guard.try_io(|inner| inner.get_ref().send(buf)) {
                 Ok(res) => return Poll::Ready(res),
                 Err(_wb) => continue,
             }
         }
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        clear_readiness(&mut self.read_ready);
-        loop {
-            let inner = Arc::get_mut(&mut self.inner)
-                .expect("AsyncDevice readiness future still holds the device");
-            let mut guard = ready!(inner.poll_write_ready_mut(cx))?;
-            match guard.try_io(|inner| inner.get_mut().flush()) {
-                Ok(res) => return Poll::Ready(res),
-                Err(_wb) => continue,
-            }
-        }
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -194,16 +179,17 @@ impl AsyncWrite for AsyncDevice {
     }
 
     fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        clear_readiness(&mut self.read_ready);
         loop {
-            let inner = Arc::get_mut(&mut self.inner)
-                .expect("AsyncDevice readiness future still holds the device");
-            let mut guard = ready!(inner.poll_write_ready_mut(cx))?;
-            match guard.try_io(|inner| inner.get_mut().write_vectored(bufs)) {
+            let buf = bufs
+                .iter()
+                .find(|buf| !buf.is_empty())
+                .map_or(&[][..], |buf| buf.as_ref());
+            let mut guard = ready!(self.inner.poll_write_ready(cx))?;
+            match guard.try_io(|inner| inner.get_ref().send(buf)) {
                 Ok(res) => return Poll::Ready(res),
                 Err(_wb) => continue,
             }
@@ -284,6 +270,7 @@ impl AsyncWrite for DeviceWriter {
 mod tests {
     use super::{AsyncDevice, Device, DeviceReader};
     use crate::configuration::Configuration;
+    use std::io::IoSlice;
     use std::net::UdpSocket;
     use std::os::fd::IntoRawFd;
     use std::time::Duration;
@@ -299,6 +286,10 @@ mod tests {
 
     fn async_device_from_socket(socket: UdpSocket) -> AsyncDevice {
         let mut config = Configuration::default();
+        #[cfg(target_vendor = "apple")]
+        config.platform_config(|platform_config| {
+            platform_config.packet_information(false);
+        });
         config.raw_fd(socket.into_raw_fd());
         AsyncDevice::new(Device::new(&config).unwrap()).unwrap()
     }
@@ -386,5 +377,53 @@ mod tests {
 
         let _: &mut Device = &mut device;
         let _split = device.split().unwrap();
+    }
+
+    #[tokio::test]
+    async fn tokio_split_writes_preserve_pending_reader_wakeup() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(peer.local_addr().unwrap()).unwrap();
+        peer.connect(socket.local_addr().unwrap()).unwrap();
+
+        let device = async_device_from_socket(socket);
+        let (mut reader, mut writer) = tokio::io::split(device);
+        let (pending_tx, pending_rx) = futures::channel::oneshot::channel();
+        let reader_task = tokio::spawn(async move {
+            let mut buf = [0; 64];
+            let mut read = Box::pin(reader.read(&mut buf));
+            let mut pending_tx = Some(pending_tx);
+            let result = futures::future::poll_fn(|cx| {
+                let result = read.as_mut().poll(cx);
+                if result.is_pending() {
+                    let _ = pending_tx.take().map(|tx| {
+                        tx.send(()).expect("pending receiver should still be alive");
+                    });
+                }
+                result
+            })
+            .await;
+            drop(read);
+            result.map(|len| (len, buf))
+        });
+
+        pending_rx.await.unwrap();
+        writer.flush().await.unwrap();
+        assert_eq!(writer.write(b"write").await.unwrap(), 5);
+        assert_eq!(
+            writer
+                .write_vectored(&[IoSlice::new(b"vectored")])
+                .await
+                .unwrap(),
+            8
+        );
+        peer.send(b"incoming packet").unwrap();
+
+        let (len, buf) = with_timeout(reader_task)
+            .await
+            .expect("reader was not woken after the packet arrived")
+            .expect("reader task panicked")
+            .expect("read failed");
+        assert_eq!(&buf[..len], b"incoming packet");
     }
 }
